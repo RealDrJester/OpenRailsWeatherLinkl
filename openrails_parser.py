@@ -203,7 +203,6 @@ class OpenRailsParser:
                 date_str = date_obj.strftime("%Y%m%d") if date_obj else datetime.now().strftime("%Y%m%d")
                 filename_suffix = f"{APP_SUFFIX}.CHAOTIC" if chaotic else f"{APP_SUFFIX}.{date_str}"
             
-            # The suffix to append to the activity name is a dot followed by the filename suffix.
             name_suffix = f".{filename_suffix}"
             
             base_stem = re.split(fr'\.{APP_SUFFIX}\.', original_path.stem)[0]
@@ -214,7 +213,6 @@ class OpenRailsParser:
             new_content, original_encoding = self._read_file(new_path)
             if not new_content: return None, "Failed to read the newly created copy."
             
-            # More robust pattern to find Name(), supporting both "quoted" and unquoted values
             name_search_pattern = re.compile(r'(\bName\s*\(\s*(?:"([^"]+)"|([^\s\)]+))\s*\))', re.IGNORECASE)
             name_match = name_search_pattern.search(new_content)
 
@@ -223,11 +221,9 @@ class OpenRailsParser:
                 quoted_name = name_match.group(2)
                 unquoted_name = name_match.group(3)
 
-                # Strip any pre-existing WTHLINK suffix to prevent duplication
                 original_name_str = (quoted_name or unquoted_name).split(f'.{APP_SUFFIX}.')[0].strip()
                 new_activity_name = f"{original_name_str}{name_suffix}"
                 
-                # Reconstruct the block, preserving quotes if they were used
                 if quoted_name is not None:
                     indent = re.match(r'(\s*)', original_block).group(1)
                     new_block = f'{indent}Name ( "{new_activity_name}" )'
@@ -239,6 +235,13 @@ class OpenRailsParser:
                 self.log(f"  > Renamed activity to: \"{new_activity_name}\"")
             else:
                 self.log("  > WARNING: Could not find activity Name() to rename.")
+
+            # More robust method to remove the static Weather() parameter
+            lines = new_content.splitlines()
+            weather_pattern = re.compile(r'^\s*Weather\s*\(\s*\d+\s*\)', re.IGNORECASE)
+            lines_without_weather = [line for line in lines if not weather_pattern.search(line)]
+            new_content = "\r\n".join(lines_without_weather) # Use Windows-style line endings
+            self.log("  > Removed static Weather() parameter.")
 
             if season is not None:
                 season_pattern = re.compile(r'(\bSeason\s*\(\s*)(\d)(\s*\))', re.IGNORECASE)
@@ -257,7 +260,8 @@ class OpenRailsParser:
                 else:
                     return None, "Could not find the end of the Activity file to add Events block."
             else:
-                clean_events_content = re.sub(r'\s*EventCategoryTime\s*\(\s*Name\s*\(\s*WTHLINK_.*?\)\s*.*?\)', '', events_match.group(2), flags=re.DOTALL | re.IGNORECASE).strip()
+                # This regex relies on the consistent formatting of the generated event blocks to find their start and end.
+                clean_events_content = re.sub(r'\s*EventCategoryTime\s*\([\s\S]*?Name\s*\(\s*WTHLINK_[\s\S]*?\n\s*\)', '', events_match.group(2), flags=re.IGNORECASE).strip()
                 final_content = f"{new_content[:events_match.start(2)]}\n{act_events_content}\n{clean_events_content}\n\t{new_content[events_match.end(2):]}"
 
             with open(new_path, 'w', encoding=original_encoding) as f: f.write(final_content)

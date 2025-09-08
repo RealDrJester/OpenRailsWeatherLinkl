@@ -60,6 +60,7 @@ class MainApplication(tk.Tk):
         self.geometry(self.config.get('window_geometry'))
         self.logo_original_img = None
         self.logo_label = None
+        self.routes_highlight_info = {}
         
         if PIL_AVAILABLE:
             icon_path = resource_path("icon1.png")
@@ -361,17 +362,63 @@ class MainApplication(tk.Tk):
         self.config.set('last_content_path', path)
         self.parser = openrails_parser.OpenRailsParser(path, self.log)
         
+        # Clear UI immediately and show loading indicator
+        self.route_listbox.delete(0, tk.END)
+        self.activity_listbox.delete(0, tk.END)
+        self.clear_info()
+        self.start_loading("Scanning for routes... This may take a moment.")
+
+        # Start background thread for file operations
         use_cache = use_cache and self.config.get('use_route_cache')
-        if use_cache:
-            cached_data = self.load_routes_from_cache(path)
-            if cached_data:
-                self.log("[Info] Loaded route list from cache.")
-                self.current_route_data = cached_data
-                self.populate_routes(from_cache=True)
-                return
-        
-        self.log("[Info] Scanning for routes... This may take a moment.")
-        self.populate_routes()
+        threading.Thread(target=self._route_loader_worker, args=(path, use_cache), daemon=True).start()
+
+    def _route_loader_worker(self, path, use_cache):
+        try:
+            if self.shutdown_event.is_set(): return
+            
+            # Step 1: Get route data (from cache or disk)
+            route_data = None
+            if use_cache:
+                route_data = self.load_routes_from_cache(path)
+                if route_data:
+                    self.log("[Info] Loaded route list from cache.")
+            
+            if not route_data:
+                self.log("[Info] Cache empty or disabled. Scanning for routes from disk...")
+                route_data = self.parser.get_all_routes()
+                self.save_routes_to_cache(path, route_data)
+            
+            if self.shutdown_event.is_set(): return
+            self.current_route_data = route_data
+            self._all_routes_sorted = sorted(self.current_route_data.keys())
+
+            # Step 2: Perform the slow check for generated files
+            highlight_info = {}
+            for name in self._all_routes_sorted:
+                if self.shutdown_event.is_set(): return
+                route_info = self.current_route_data.get(name)
+                has_files = route_info and self.parser.route_has_generated_files(route_info['path'])
+                highlight_info[name] = has_files
+
+            # Step 3: Schedule UI update on the main thread
+            if not self.shutdown_event.is_set():
+                self.after(0, self._finish_route_population, self._all_routes_sorted, highlight_info)
+
+        except Exception as e:
+            self.log(f"[CRITICAL] Unhandled exception in route loading thread: {e}")
+            self.log(traceback.format_exc())
+        finally:
+            # Step 4: Stop the loading indicator
+            if not self.shutdown_event.is_set():
+                self.after(0, self.stop_loading)
+
+    def _finish_route_population(self, route_names, highlight_info):
+        self.routes_highlight_info = highlight_info
+        self.route_listbox.delete(0, tk.END)
+        for i, name in enumerate(route_names):
+            self.route_listbox.insert(tk.END, name)
+            if self.routes_highlight_info.get(name, False):
+                self.route_listbox.itemconfig(i, {'bg': '#204020' if sv_ttk.get_theme() == 'dark' else '#DDFFDD'})
         
     def refresh_routes(self):
         path = self.path_combo.get()
@@ -389,28 +436,13 @@ class MainApplication(tk.Tk):
                 self.config.add_content_path(p_str); self.path_combo['values'] = self.config.get('content_paths'); self.path_combo.set(p_str); self.load_content_folder(p_str); return
         self.log("[Warning] Auto-detection failed. Please select a path manually.")
                 
-    def populate_routes(self, from_cache=False):
-        self.route_listbox.delete(0, tk.END); self.activity_listbox.delete(0, tk.END); self.clear_info()
-        
-        if not from_cache:
-            self.current_route_data = self.parser.get_all_routes()
-            self.save_routes_to_cache(self.path_combo.get(), self.current_route_data)
-
-        self._all_routes_sorted = sorted(self.current_route_data.keys())
-        for i, name in enumerate(self._all_routes_sorted):
-            self.route_listbox.insert(tk.END, name)
-            route_info = self.current_route_data.get(name)
-            if route_info and self.parser.route_has_generated_files(route_info['path']):
-                self.route_listbox.itemconfig(i, {'bg': '#204020' if sv_ttk.get_theme() == 'dark' else '#DDFFDD'})
-
     def _filter_routes(self, event=None):
         filter_text = self.route_filter_var.get().lower()
         self.route_listbox.delete(0, tk.END)
         for i, name in enumerate(self._all_routes_sorted):
             if filter_text in name.lower():
                 self.route_listbox.insert(tk.END, name)
-                route_info = self.current_route_data.get(name)
-                if route_info and self.parser.route_has_generated_files(route_info['path']):
+                if self.routes_highlight_info.get(name, False):
                     new_index = self.route_listbox.get(0, "end").index(name)
                     self.route_listbox.itemconfig(new_index, {'bg': '#204020' if sv_ttk.get_theme() == 'dark' else '#DDFFDD'})
 
@@ -749,9 +781,11 @@ class MainApplication(tk.Tk):
             route_info = self.current_route_data.get(self.route_listbox.get(self.route_listbox.curselection()[0]))
             
             date_obj, weather_events, msg, season = None, None, None, self.activity_details.get('season', 1)
+            activity_start_seconds = self.activity_details.get('start_time', 0)
+            add_thunder = self.add_thunder_var.get(); add_wind = self.add_wind_var.get(); add_rain = self.add_rain_var.get()
 
             if chaotic:
-                weather_events, msg = self.weather.create_chaotic_weather_events(self.sound_manager, route_info['path'])
+                weather_events, msg = self.weather.create_chaotic_weather_events(self.sound_manager, route_info['path'], activity_start_seconds, add_thunder, add_wind, add_rain)
             else:
                 if historical:
                     if not self.historical_selection:
@@ -759,20 +793,17 @@ class MainApplication(tk.Tk):
                         if not self.shutdown_event.is_set(): self.after(0, self.stop_loading)
                         return
                     date_obj = self.historical_selection['date']
-                    start_hour = self.historical_selection['hour']
                 else: # Live Weather
                     date_obj = datetime.now().date()
-                    start_hour = datetime.now().hour
                 
                 season = self.weather.get_season(date_obj, self.found_coords[0])
-                add_thunder = self.add_thunder_var.get(); add_wind = self.add_wind_var.get(); add_rain = self.add_rain_var.get()
                 transition_secs = self.config.get('weather_transition_secs')
                 
                 path_coords_for_api = self.path_coords_cache
                 if not path_coords_for_api:
                     path_coords_for_api = [(self.found_coords, 0)] if self.found_coords else []
 
-                weather_events, msg = self.weather.create_weather_events_string(path_coords_for_api, self.path_dist, season, date_obj, start_hour, add_thunder, add_wind, add_rain, self.sound_manager, route_info['path'], transition_secs)
+                weather_events, msg = self.weather.create_weather_events_string(path_coords_for_api, self.path_dist, season, date_obj, activity_start_seconds, add_thunder, add_wind, add_rain, self.sound_manager, route_info['path'], transition_secs)
                 
             if self.shutdown_event.is_set(): return
             if not weather_events: self.log(f"[ERROR] Weather event string creation failed: {msg}"); self.after(0, self.stop_loading); return

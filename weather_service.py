@@ -111,19 +111,34 @@ class WeatherService:
         return all_results
 
     def get_season(self, date_obj, lat):
-        month = date_obj.month
+        # Use astronomical season start dates for more accuracy
+        spring_equinox = (3, 20)
+        summer_solstice = (6, 21)
+        autumn_equinox = (9, 22)
+        winter_solstice = (12, 21)
+
+        current_date = (date_obj.month, date_obj.day)
+
         if lat >= 0: # Northern Hemisphere
-            if month in [3, 4, 5]: return 0 # Spring
-            if month in [6, 7, 8]: return 1 # Summer
-            if month in [9, 10, 11]: return 2 # Autumn
-            return 3 # Winter
+            if spring_equinox <= current_date < summer_solstice:
+                return 0  # Spring
+            elif summer_solstice <= current_date < autumn_equinox:
+                return 1  # Summer
+            elif autumn_equinox <= current_date < winter_solstice:
+                return 2  # Autumn
+            else:  # Covers late Dec, Jan, Feb, early March
+                return 3  # Winter
         else: # Southern Hemisphere
-            if month in [9, 10, 11]: return 0 # Spring
-            if month in [12, 1, 2]: return 1 # Summer
-            if month in [3, 4, 5]: return 2 # Autumn
-            return 3 # Winter
+            if spring_equinox <= current_date < summer_solstice:
+                return 2  # Autumn
+            elif summer_solstice <= current_date < autumn_equinox:
+                return 3  # Winter
+            elif autumn_equinox <= current_date < winter_solstice:
+                return 0  # Spring
+            else: # Covers late Dec, Jan, Feb, early March
+                return 1  # Summer
             
-    def create_weather_events_string(self, path_coords, path_dist, season, date_obj, start_hour, add_thunder_sounds, add_wind_sounds, add_rain_sounds, sound_manager, route_path, transition_secs):
+    def create_weather_events_string(self, path_coords, path_dist, season, date_obj, activity_start_seconds, add_thunder_sounds, add_wind_sounds, add_rain_sounds, sound_manager, route_path, transition_secs):
         weather_points = [p[0] for p in path_coords] if path_coords else []
         weather_data_list = self.get_weather_data(weather_points, date_obj)
         if not weather_data_list: return None, "Could not fetch weather data from API."
@@ -150,34 +165,53 @@ class WeatherService:
             
         events = []; sound_events = []; sound_channels = {}; sound_playlists = {}; global_sound_counter = 0
         num_locations = len(weather_data_list)
-        total_intervals = 48
-        start_time_of_day_secs = start_hour * 3600
+        total_intervals = 48 # 48 intervals of 30 minutes = 24 hours
 
         try:
             for i in range(total_intervals):
                 location_index = min(int((i / total_intervals) * num_locations), num_locations - 1)
+                
+                hour_in_day = i // 2
+                
                 hourly = weather_data_list[location_index].get("hourly", {})
                 
-                current_hour_idx = start_hour + (i // 2)
                 def get_val(param):
-                    if not hourly or not hourly.get(param) or current_hour_idx >= len(hourly[param]): return 0
-                    val_current = hourly[param][current_hour_idx] if hourly[param][current_hour_idx] is not None else 0
-                    val_next_idx = current_hour_idx + 1
-                    if val_next_idx >= len(hourly[param]): val_next = val_current
-                    else: val_next = hourly[param][val_next_idx] if hourly[param][val_next_idx] is not None else val_current
+                    data_series = hourly.get(param)
+                    if not data_series or hour_in_day >= len(data_series): return 0
+                    
+                    val_current = data_series[hour_in_day] if data_series[hour_in_day] is not None else 0
+                    
+                    next_hour_in_day = hour_in_day + 1
+                    if next_hour_in_day >= len(data_series):
+                        val_next = val_current
+                    else:
+                        val_next = data_series[next_hour_in_day] if data_series[next_hour_in_day] is not None else val_current
+                    
                     return (val_current + val_next) / 2.0 if (i % 2 == 1) else val_current
 
                 wmo = int(get_val("weathercode")); temp = get_val("temperature_2m"); wind_speed = get_val("windspeed_10m"); precip_mm = get_val("precipitation")
                 p = map_weather(wmo, get_val("cloudcover"), precip_mm, get_val("visibility"), temp)
                 
-                event_time_offset = i * 1800 # 30 minute intervals
-                event_time_seconds = start_time_of_day_secs + event_time_offset
+                event_time_seconds = i * 1800 
                 
-                # Make the first event's transition time short, subsequent ones use the user setting.
                 current_transition_time = 60 if i == 0 else transition_secs
                 
-                event_lines = [ f"\t\tEventCategoryTime ( ID ( 900{i} ) Name ( WTHLINK_Interval_{i} ) Time ( {event_time_seconds} ) Outcomes ( ORTSWeatherChange ( ORTSOvercast ( {p['Overcast']:.2f} {current_transition_time} ) ORTSFog ( {p['Fog']:.0f} {current_transition_time} ) ORTSPrecipitationIntensity ( {p['Precipitation']:.5f} {current_transition_time} ) ORTSPrecipitationLiquidity ( {p['Liquidity']:.1f} {current_transition_time} ) ) ) )" ]
-                events.extend(event_lines)
+                event_block = f"""		EventCategoryTime (
+			EventTypeTime ( )
+			ID ( 900{i} )
+			Activation_Level ( 1 )
+			Name ( WTHLINK_Interval_{i} )
+			Time ( {event_time_seconds} )
+			Outcomes (
+				ORTSWeatherChange (
+					ORTSOvercast ( {p['Overcast']:.2f} {current_transition_time} )
+					ORTSFog ( {p['Fog']:.0f} {current_transition_time} )
+					ORTSPrecipitationIntensity ( {p['Precipitation']:.5f} {current_transition_time} )
+					ORTSPrecipitationLiquidity ( {p['Liquidity']:.1f} {current_transition_time} )
+				)
+			)
+		)"""
+                events.append(event_block)
 
                 conditions = set()
                 if add_wind_sounds and p['Liquidity'] < 0.2 and precip_mm >= self.BLIZZARD_PRECIP_MMH and wind_speed > self.WINDY_THRESHOLD_KMH: conditions.add("blizzard")
@@ -193,7 +227,7 @@ class WeatherService:
                 for sound_def in sound_manager.sound_definitions:
                     category = sound_def['category']
                     if sound_def['condition'] in conditions:
-                        sound_channels.setdefault(category, start_time_of_day_secs)
+                        sound_channels.setdefault(category, 0)
                         if event_time_seconds >= sound_channels[category]:
                             if not sound_playlists.get(category):
                                 all_sounds = sound_manager.sounds.get(category, [])
@@ -204,7 +238,17 @@ class WeatherService:
                                 schedule_time = max(sound_channels[category], event_time_seconds + random.randint(1, 5)) if sound_def['condition'] != 'thunderstorm' else event_time_seconds + random.randint(10, 900)
                                 sound_filename_in_act = sound_manager.copy_sound_to_route(sound_info['path'], route_path)
                                 if sound_filename_in_act:
-                                    sound_events.extend([f"\t\tEventCategoryTime ( ID ( 9{global_sound_counter} ) Name ( WTHLINK_{category}_{i}_{global_sound_counter} ) Time ( {schedule_time} ) Outcomes ( ORTSActivitySound ( ORTSActSoundFile ( \"{sound_filename_in_act}\" {sound_info['sound_type']} ) ) ) )"])
+                                    sound_block = f"""		EventCategoryTime (
+			EventTypeTime ( )
+			ID ( 9{global_sound_counter} )
+			Activation_Level ( 1 )
+			Name ( WTHLINK_{category}_{i}_{global_sound_counter} )
+			Time ( {schedule_time} )
+			Outcomes (
+				ORTSActivitySound ( ORTSActSoundFile ( "{sound_filename_in_act}" {sound_info['sound_type']} ) )
+			)
+		)"""
+                                    sound_events.append(sound_block)
                                     global_sound_counter += 1
                                     sound_channels[category] = schedule_time + sound_info['duration']
         except (IndexError, KeyError) as e: return None, f"Incomplete weather data from API. Error: {e}"
@@ -224,11 +268,9 @@ class WeatherService:
             
             p = {"Overcast": 0.1, "Fog": 50000, "Precipitation": 0.0, "Liquidity": 1.0}
 
-            # Visibility
             vis_node = metar_node.find('visibility_statute_mi')
             if vis_node is not None and vis_node.text is not None:
                 try:
-                    # Handles values like '6+' by removing non-numeric characters
                     cleaned_text = re.sub(r'[^\d.]', '', vis_node.text)
                     if cleaned_text:
                          vis_mi = float(cleaned_text)
@@ -236,7 +278,6 @@ class WeatherService:
                 except (ValueError, TypeError):
                     self.log(f"[WARN] Could not parse visibility from METAR: '{vis_node.text}'")
 
-            # Clouds
             cloud_cover = {"FEW": 0.2, "SCT": 0.4, "BKN": 0.75, "OVC": 1.0, "CLR": 0.0, "SKC": 0.0}
             max_cover = 0.0
             for sky_node in metar_node.findall('sky_condition'):
@@ -245,7 +286,6 @@ class WeatherService:
                     max_cover = cloud_cover.get(cover, 0)
             p["Overcast"] = max_cover
 
-            # Weather Phenomena (Precipitation, etc.)
             precip_map = { "RA": 2.0, "-RA": 0.5, "+RA": 8.0, "SN": 2.0, "-SN": 0.5, "+SN": 8.0, "DZ": 0.5, "FG": 0.0, "BR": 0.0, "TS": 8.0 }
             liquidity_map = { "RA": 1.0, "SN": 0.0, "DZ": 1.0, "TS": 1.0 }
             weather_node = metar_node.find('wx_string')
@@ -257,11 +297,25 @@ class WeatherService:
                         if code in liquidity_map:
                             p["Liquidity"] = liquidity_map[code]
                         break
-                if "FG" in weather_str or "BR" in weather_str: # Fog or Mist
+                if "FG" in weather_str or "BR" in weather_str:
                     p["Fog"] = int(min(p["Fog"], 800))
                     p["Overcast"] = max(p["Overcast"], 0.9)
 
-            event = f"""\t\tEventCategoryTime ( ID ( 9000 ) Name ( WTHLINK_METAR_{icao_code} ) Time ( 0 ) Outcomes ( ORTSWeatherChange ( ORTSOvercast ( {p['Overcast']:.2f} 60 ) ORTSFog ( {p['Fog']:.0f} 60 ) ORTSPrecipitationIntensity ( {p['Precipitation']:.5f} 60 ) ORTSPrecipitationLiquidity ( {p['Liquidity']:.1f} 60 ) ) ) )"""
+            event = f"""		EventCategoryTime (
+			EventTypeTime ( )
+			ID ( 9000 )
+			Activation_Level ( 1 )
+			Name ( WTHLINK_METAR_{icao_code} )
+			Time ( 0 )
+			Outcomes (
+				ORTSWeatherChange (
+					ORTSOvercast ( {p['Overcast']:.2f} 60 )
+					ORTSFog ( {p['Fog']:.0f} 60 )
+					ORTSPrecipitationIntensity ( {p['Precipitation']:.5f} 60 )
+					ORTSPrecipitationLiquidity ( {p['Liquidity']:.1f} 60 )
+				)
+			)
+		)"""
             return event, f"Successfully created weather from METAR at {icao_code}."
             
         except requests.exceptions.RequestException as e:
@@ -269,17 +323,78 @@ class WeatherService:
         except ET.ParseError as e:
             return None, f"Failed to parse METAR XML response: {e}"
 
-    def create_chaotic_weather_events(self, sound_manager, route_path):
+    def create_chaotic_weather_events(self, sound_manager, route_path, activity_start_seconds, add_thunder_sounds, add_wind_sounds, add_rain_sounds):
         events = []
+        sound_events = []
+        sound_channels = {}
+        sound_playlists = {}
+        global_sound_counter = 0
+
         for i in range(20): # Generate 20 chaotic events
             event_time = i * 300 # Event every 5 minutes
             overcast = random.uniform(0.0, 1.0)
             fog = random.choice([random.randint(50, 2000), random.randint(10000, 80000)])
-            precip = random.choice([0.0, random.uniform(0.1, 15.0)])
-            liquidity = random.uniform(0.0, 1.0) if precip > 0 else 1.0
+            precip_mm = random.choice([0.0, random.uniform(0.1, 15.0)])
+            liquidity = random.uniform(0.0, 1.0) if precip_mm > 0 else 1.0
             transition = random.randint(15, 60)
-            events.append(f"""\t\tEventCategoryTime ( ID ( 900{i} ) Name ( WTHLINK_Chaotic_{i} ) Time ( {event_time} ) Outcomes ( ORTSWeatherChange ( ORTSOvercast ( {overcast:.2f} {transition} ) ORTSFog ( {int(fog)} {transition} ) ORTSPrecipitationIntensity ( {precip/1000.0:.5f} {transition} ) ORTSPrecipitationLiquidity ( {liquidity:.1f} {transition} ) ) ) )""")
-        return "\n".join(events), "Chaotic weather events generated for testing."
+            
+            event_block = f"""		EventCategoryTime (
+			EventTypeTime ( )
+			ID ( 900{i} )
+			Activation_Level ( 1 )
+			Name ( WTHLINK_Chaotic_{i} )
+			Time ( {event_time} )
+			Outcomes (
+				ORTSWeatherChange (
+					ORTSOvercast ( {overcast:.2f} {transition} )
+					ORTSFog ( {int(fog)} {transition} )
+					ORTSPrecipitationIntensity ( {precip_mm/1000.0:.5f} {transition} )
+					ORTSPrecipitationLiquidity ( {liquidity:.1f} {transition} )
+				)
+			)
+		)"""
+            events.append(event_block)
+
+            conditions = set()
+            is_windy = random.random() < 0.3
+            if add_thunder_sounds and precip_mm > self.HEAVY_RAIN_MMH and liquidity > 0.5 and random.random() < 0.5: conditions.add("thunderstorm")
+            if add_wind_sounds and is_windy: conditions.add("windy")
+            if add_wind_sounds and precip_mm > self.BLIZZARD_PRECIP_MMH and liquidity < 0.2 and is_windy: conditions.add("blizzard")
+            
+            if add_rain_sounds and precip_mm > self.LIGHT_RAIN_MMH and liquidity > 0.5:
+                if precip_mm >= self.HEAVY_RAIN_MMH: conditions.add("heavy_rain")
+                elif precip_mm >= self.MEDIUM_RAIN_MMH: conditions.add("medium_rain")
+                else: conditions.add("light_rain")
+
+            for sound_def in sound_manager.sound_definitions:
+                category = sound_def['category']
+                if sound_def['condition'] in conditions:
+                    sound_channels.setdefault(category, 0)
+                    if event_time >= sound_channels[category]:
+                        if not sound_playlists.get(category):
+                            all_sounds = sound_manager.sounds.get(category, [])
+                            if all_sounds: sound_playlists[category] = random.sample(all_sounds, len(all_sounds))
+                        
+                        if sound_playlists.get(category):
+                            sound_info = sound_playlists[category].pop()
+                            schedule_time = max(sound_channels[category], event_time + random.randint(1, 5)) if sound_def['condition'] != 'thunderstorm' else event_time + random.randint(10, 150)
+                            sound_filename_in_act = sound_manager.copy_sound_to_route(sound_info['path'], route_path)
+                            if sound_filename_in_act:
+                                sound_block = f"""		EventCategoryTime (
+			EventTypeTime ( )
+			ID ( 9{global_sound_counter} )
+			Activation_Level ( 1 )
+			Name ( WTHLINK_{category}_{i}_{global_sound_counter} )
+			Time ( {schedule_time} )
+			Outcomes (
+				ORTSActivitySound ( ORTSActSoundFile ( "{sound_filename_in_act}" {sound_info['sound_type']} ) )
+			)
+		)"""
+                                sound_events.append(sound_block)
+                                global_sound_counter += 1
+                                sound_channels[category] = schedule_time + sound_info['duration']
+
+        return "\n".join(events + sound_events), "Chaotic weather and sound events generated for testing."
 
     def save_forecast_as_preset(self, parent_app):
         if not self.current_forecast_data:
